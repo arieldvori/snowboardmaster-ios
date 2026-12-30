@@ -340,8 +340,8 @@ final class TrackingManager: NSObject, ObservableObject, CLLocationManagerDelega
         }
 
         state = LiveTrackingState(
-            hasBarometer: CMAltimeter.isRelativeAltitudeAvailable(),
-            lastCompletedSessionId: savedId
+            lastCompletedSessionId: savedId,
+            hasBarometer: CMAltimeter.isRelativeAltitudeAvailable()
         )
 
         if let savedId {
