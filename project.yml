@@ -1,0 +1,65 @@
+name: SnowboardMasterGudauri
+options:
+  bundleIdPrefix: com.snowboardmaster.gudauri
+  deploymentTarget:
+    iOS: "16.4"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.4"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+
+targets:
+  SnowboardMasterGudauri:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.4"
+    sources:
+      - path: SnowboardMaster
+        excludes:
+          - WebAssets/**
+          - Info.plist
+      - path: SnowboardMaster/WebAssets
+        type: folder
+        buildPhase: resources
+    info:
+      path: SnowboardMaster/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.snowboardmaster.gudauri.ios
+        INFOPLIST_FILE: SnowboardMaster/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+
+  SnowboardMasterTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.4"
+    sources:
+      - path: SnowboardMasterTests
+    dependencies:
+      - target: SnowboardMasterGudauri
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.snowboardmaster.gudauri.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  SnowboardMasterGudauri:
+    build:
+      targets:
+        SnowboardMasterGudauri: all
+        SnowboardMasterTests: [test]
+    test:
+      targets:
+        - SnowboardMasterTests
+    archive:
+      config: Release
+
