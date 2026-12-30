@@ -368,6 +368,61 @@ enum GeoJsonBridgeFormatter {
         return serializeJSON(["type": "FeatureCollection", "features": features])
     }
 
+    static func squadMembersGeoJson(_ members: [SquadMemberState], ownDeviceId: String) -> String {
+        let features: [[String: Any]] = members.compactMap { m in
+            guard m.deviceId != ownDeviceId, m.sharingEnabled, let lat = m.lat, let lon = m.lon else { return nil }
+            var label = m.displayName
+            if let alt = m.altitudeM, alt > 0 { label += " · \(Int(alt))m" }
+            return [
+                "type": "Feature",
+                "properties": ["deviceId": m.deviceId, "label": label, "color": m.colorHex.isEmpty ? "#F97316" : m.colorHex],
+                "geometry": ["type": "Point", "coordinates": [lon, lat]]
+            ]
+        }
+        return serializeJSON(["type": "FeatureCollection", "features": features])
+    }
+
+    static func meetingSpotGeoJson(_ spot: SquadMeetingSpot?) -> String {
+        guard let spot else { return emptyFeatureCollection }
+        let label = spot.timeLabel.isEmpty ? spot.name : "\(spot.name) (\(spot.timeLabel))"
+        return serializeJSON([
+            "type": "FeatureCollection",
+            "features": [[
+                "type": "Feature",
+                "properties": ["label": label],
+                "geometry": ["type": "Point", "coordinates": [spot.lon, spot.lat]]
+            ]]
+        ])
+    }
+
+    static func skiNavRouteGeoJson(_ route: SkiNavigationRoute?) -> String {
+        guard let route, !route.steps.isEmpty else { return emptyFeatureCollection }
+        let features: [[String: Any]] = route.steps.compactMap { step in
+            guard step.coords.count >= 2 else { return nil }
+            let color: String
+            switch step.kind {
+            case .LIFT: color = "#F59E0B"
+            case .WALK: color = "#CBD5E1"
+            case .PISTE:
+                switch step.difficulty {
+                case .NOVICE: color = "#22C55E"
+                case .EASY: color = "#3B82F6"
+                case .INTERMEDIATE: color = "#EF4444"
+                case .ADVANCED: color = "#E2E8F0"
+                case .FREERIDE: color = "#A855F7"
+                case .UNKNOWN: color = "#10B981"
+                }
+            }
+            let coords = step.coords.map { [$0.lon, $0.lat] }
+            return [
+                "type": "Feature",
+                "properties": ["kind": step.kind.rawValue, "color": color, "name": step.name],
+                "geometry": ["type": "LineString", "coordinates": coords]
+            ]
+        }
+        return serializeJSON(["type": "FeatureCollection", "features": features])
+    }
+
     private static func serializeJSON(_ dict: [String: Any]) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let str = String(data: data, encoding: .utf8) else {
@@ -391,6 +446,13 @@ struct Gudauri3DMapView: UIViewRepresentable {
     var showLiftStatusOverlay: Bool = true
     var savedPlacesGeoJson: String? = nil
     var showSavedPlaces: Bool = true
+    var squadMembersGeoJson: String? = nil
+    var showSquadMembers: Bool = true
+    var meetingSpotGeoJson: String? = nil
+    var showMeetingSpot: Bool = true
+    var skiNavRouteGeoJson: String? = nil
+    var fitSkiNavTrigger: Int = 0
+    var meetingPickerEnabled: Bool = false
     var highlightedFeatureGeoJson: String? = nil
     var highlightedFeatureLat: Double = 0
     var highlightedFeatureLon: Double = 0
@@ -419,6 +481,7 @@ struct Gudauri3DMapView: UIViewRepresentable {
     var replaySeekIndex: Int = 0
     var replaySeekTrigger: Int = 0
     var onRouteUpdated: ((String) -> Void)? = nil
+    var onMeetingPointPicked: ((Double, Double) -> Void)? = nil
     var onReplayTick: ((Int) -> Void)? = nil
     var onReplayEnded: (() -> Void)? = nil
 
@@ -436,6 +499,9 @@ struct Gudauri3DMapView: UIViewRepresentable {
           },
           onRouteUpdated: function(jsonStr) {
             window.webkit.messageHandlers.snowboardMapBridge.postMessage({ type: "onRouteUpdated", payload: jsonStr });
+          },
+          onMeetingPointPicked: function(lat, lon) {
+            window.webkit.messageHandlers.snowboardMapBridge.postMessage({ type: "onMeetingPointPicked", lat: lat, lon: lon });
           },
           onReplayTick: function(index) {
             window.webkit.messageHandlers.snowboardMapBridge.postMessage({ type: "onReplayTick", index: index });
@@ -485,6 +551,10 @@ struct Gudauri3DMapView: UIViewRepresentable {
         private var lastSectorTrigger = 0
         private var lastLiftOverlayKey: String?
         private var lastSavedPlacesKey: String?
+        private var lastSquadMembersKey: String?
+        private var lastMeetingSpotKey: String?
+        private var lastSkiNavKey: String?
+        private var lastMeetingPicker: Bool?
         private var lastHighlightTrigger = 0
         private var lastFlyToTrigger = 0
         private var lastSavedRouteTrigger = 0
@@ -510,6 +580,11 @@ struct Gudauri3DMapView: UIViewRepresentable {
             case "onRouteUpdated":
                 if let payload = body["payload"] as? String {
                     parent.onRouteUpdated?(payload)
+                }
+            case "onMeetingPointPicked":
+                if let lat = (body["lat"] as? NSNumber)?.doubleValue,
+                   let lon = (body["lon"] as? NSNumber)?.doubleValue {
+                    parent.onMeetingPointPicked?(lat, lon)
                 }
             case "onReplayTick":
                 if let idx = (body["index"] as? NSNumber)?.intValue {
@@ -607,6 +682,33 @@ struct Gudauri3DMapView: UIViewRepresentable {
             if lastSavedPlacesKey != placesKey {
                 lastSavedPlacesKey = placesKey
                 exec("window.SnowboardMapApi && window.SnowboardMapApi.setSavedPlaces(\(GeoJsonBridgeFormatter.jsStringLiteral(placesPayload)), \(parent.showSavedPlaces));")
+            }
+
+            let squadPayload = parent.squadMembersGeoJson ?? GeoJsonBridgeFormatter.emptyFeatureCollection
+            let squadKey = "\(parent.showSquadMembers)_\(squadPayload.hashValue)"
+            if lastSquadMembersKey != squadKey {
+                lastSquadMembersKey = squadKey
+                exec("window.SnowboardMapApi && window.SnowboardMapApi.setSquadMembers(\(GeoJsonBridgeFormatter.jsStringLiteral(squadPayload)), \(parent.showSquadMembers));")
+            }
+
+            let meetPayload = parent.meetingSpotGeoJson ?? GeoJsonBridgeFormatter.emptyFeatureCollection
+            let meetKey = "\(parent.showMeetingSpot)_\(meetPayload.hashValue)"
+            if lastMeetingSpotKey != meetKey {
+                lastMeetingSpotKey = meetKey
+                exec("window.SnowboardMapApi && window.SnowboardMapApi.setMeetingSpot(\(GeoJsonBridgeFormatter.jsStringLiteral(meetPayload)), \(parent.showMeetingSpot));")
+            }
+
+            let navPayload = parent.skiNavRouteGeoJson ?? GeoJsonBridgeFormatter.emptyFeatureCollection
+            let navKey = "\(parent.fitSkiNavTrigger)_\(navPayload.hashValue)"
+            if lastSkiNavKey != navKey {
+                lastSkiNavKey = navKey
+                let shouldFit = parent.fitSkiNavTrigger > 0 && parent.skiNavRouteGeoJson != nil
+                exec("window.SnowboardMapApi && window.SnowboardMapApi.setSkiNavRoute(\(GeoJsonBridgeFormatter.jsStringLiteral(navPayload)), \(shouldFit));")
+            }
+
+            if lastMeetingPicker != parent.meetingPickerEnabled {
+                lastMeetingPicker = parent.meetingPickerEnabled
+                exec("window.SnowboardMapApi && window.SnowboardMapApi.setMeetingPickerEnabled(\(parent.meetingPickerEnabled));")
             }
 
             if lastHighlightTrigger != parent.highlightedFeatureTrigger && parent.highlightedFeatureTrigger > 0 {

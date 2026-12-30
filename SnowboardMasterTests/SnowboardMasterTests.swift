@@ -74,4 +74,27 @@ final class SnowboardMasterTests: XCTestCase {
         XCTAssertNotNil(landing.jump)
         XCTAssertEqual(landing.jump!.airtimeSec, 0.65, accuracy: 0.02)
     }
+
+    func testGudauriSkiRouter() {
+        let repo = GudauriResortRepository.loadFromBundle()
+        let router = GudauriSkiRouter(resortRepository: repo)
+
+        let upRoute = router.findRoute(
+            startLat: 42.4782, startLon: 44.4961,
+            destLat: 42.4938, destLon: 44.5024,
+            destinationName: "Kudebi Peak",
+            maxDifficulty: .ALL
+        )
+        XCTAssertNotNil(upRoute)
+        XCTAssertTrue(upRoute!.steps.contains { $0.kind == .LIFT })
+
+        let downEasy = router.findRoute(
+            startLat: 42.4938, startLon: 44.5024,
+            destLat: 42.4782, destLon: 44.4961,
+            destinationName: "New Gudauri Base",
+            maxDifficulty: .EASY
+        )
+        XCTAssertNotNil(downEasy)
+        XCTAssertFalse(downEasy!.steps.isEmpty)
+    }
 }

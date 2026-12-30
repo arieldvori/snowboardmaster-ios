@@ -32,17 +32,23 @@ struct RootContentView: View {
                     }
                     .tag(1)
 
-                LogbookTabView(viewModel: viewModel)
+                SquadTabView(viewModel: viewModel)
                     .tabItem {
-                        Label("Logbook", systemImage: "clock.arrow.circlepath")
+                        Label("Squad", systemImage: "person.3.fill")
                     }
                     .tag(2)
+
+                LogbookTabView(viewModel: viewModel)
+                    .tabItem {
+                        Label("Log", systemImage: "clock.arrow.circlepath")
+                    }
+                    .tag(3)
 
                 GudauriConditionsTabView(viewModel: viewModel)
                     .tabItem {
                         Label("Gudauri", systemImage: "snowflake")
                     }
-                    .tag(3)
+                    .tag(4)
             }
             .tint(p.primary)
 

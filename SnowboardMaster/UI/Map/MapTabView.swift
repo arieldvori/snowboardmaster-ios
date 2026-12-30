@@ -9,6 +9,8 @@ struct MapTabView: View {
     @State private var showSavedSheet = false
     @State private var showSaveRouteAlert = false
     @State private var showPinPlaceSheet = false
+    @State private var showMeetSheet = false
+    @State private var meetingPickerEnabled = false
     @State private var routeNameInput = ""
 
     @State private var recenterTrigger = 0
@@ -34,6 +36,12 @@ struct MapTabView: View {
             resort: viewModel.resortRepository
         )
         let placesGeo = GeoJsonBridgeFormatter.savedPlacesGeoJson(viewModel.savedPlaces)
+        let squadGeo = GeoJsonBridgeFormatter.squadMembersGeoJson(
+            viewModel.squadState.snapshot?.members ?? [],
+            ownDeviceId: viewModel.squadState.profile.deviceId
+        )
+        let meetGeo = GeoJsonBridgeFormatter.meetingSpotGeoJson(viewModel.squadState.snapshot?.meeting)
+        let skiNavGeo = GeoJsonBridgeFormatter.skiNavRouteGeoJson(viewModel.squadState.activeNavRoute)
 
         ZStack {
             if selectedMapMode == 1 {
@@ -53,6 +61,13 @@ struct MapTabView: View {
                     showLiftStatusOverlay: viewModel.mapState.showLiftStatusLayer,
                     savedPlacesGeoJson: placesGeo,
                     showSavedPlaces: viewModel.mapState.showSavedPlacesLayer,
+                    squadMembersGeoJson: squadGeo,
+                    showSquadMembers: viewModel.squadState.profile.isJoined,
+                    meetingSpotGeoJson: meetGeo,
+                    showMeetingSpot: viewModel.squadState.snapshot?.meeting != nil,
+                    skiNavRouteGeoJson: skiNavGeo,
+                    fitSkiNavTrigger: viewModel.squadState.fitSkiNavTrigger,
+                    meetingPickerEnabled: meetingPickerEnabled,
                     highlightedFeatureGeoJson: highlightedGeoJson,
                     highlightedFeatureLat: highlightedLat,
                     highlightedFeatureLon: highlightedLon,
@@ -73,6 +88,10 @@ struct MapTabView: View {
                     clearRouteTrigger: clearRouteTrigger,
                     onRouteUpdated: { json in
                         viewModel.onRouteDraftUpdatedFromMap(json)
+                    },
+                    onMeetingPointPicked: { lat, lon in
+                        meetingPickerEnabled = false
+                        viewModel.setMeetingSpot(name: "Map Meeting Pin", note: "", timeLabel: "", lat: lat, lon: lon)
                     }
                 )
                 .ignoresSafeArea(edges: .top)
@@ -86,6 +105,10 @@ struct MapTabView: View {
                 Spacer()
                 if selectedMapMode == 0 && viewModel.mapState.routePlannerEnabled {
                     routePlannerHudCard
+                } else if selectedMapMode == 0 && meetingPickerEnabled {
+                    meetingPickerBanner
+                } else if selectedMapMode == 0, let activeNav = viewModel.squadState.activeNavRoute {
+                    skiNavHudCard(activeNav)
                 }
             }
             .padding(.top, 8)
@@ -99,6 +122,16 @@ struct MapTabView: View {
                 }
             }
         }
+        .onAppear { viewModel.enterSquadWatch() }
+        .onDisappear { viewModel.exitSquadWatch() }
+        .onChange(of: viewModel.squadState.focusTrigger) { trig in
+            if trig > 0 {
+                selectedMapMode = 0
+                flyToLat = viewModel.squadState.focusLat
+                flyToLon = viewModel.squadState.focusLon
+                flyToTrigger += 1
+            }
+        }
         .sheet(isPresented: $showLayersSheet) {
             terrainLayersSheet
         }
@@ -110,6 +143,9 @@ struct MapTabView: View {
         }
         .sheet(isPresented: $showPinPlaceSheet) {
             pinPlaceDialog
+        }
+        .sheet(isPresented: $showMeetSheet) {
+            mapMeetingSheet
         }
         .alert("Save Planned Line", isPresented: $showSaveRouteAlert) {
             TextField("Line name (e.g. Sadzele West Bowl)", text: $routeNameInput)
@@ -195,6 +231,16 @@ struct MapTabView: View {
             mapControlBtn(icon: "point.topleft.down.curvedto.point.bottomright.up", active: viewModel.mapState.routePlannerEnabled) {
                 viewModel.toggleRoutePlanner()
             }
+            mapControlBtn(icon: "mappin.circle.fill", active: viewModel.squadState.snapshot?.meeting != nil || meetingPickerEnabled) {
+                if meetingPickerEnabled {
+                    meetingPickerEnabled = false
+                } else if !viewModel.squadState.profile.isJoined {
+                    viewModel.selectedTab = 2
+                    viewModel.showBanner("Join or create a squad to set a meeting spot")
+                } else {
+                    showMeetSheet = true
+                }
+            }
             mapControlBtn(icon: "mappin.and.ellipse", active: false) {
                 showPinPlaceSheet = true
             }
@@ -255,6 +301,136 @@ struct MapTabView: View {
             }
         }
         .padding(.horizontal, 14)
+    }
+
+    private var meetingPickerBanner: some View {
+        Button {
+            meetingPickerEnabled = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "mappin.circle.fill")
+                Text("Tap the map to place Meeting Spot (Tap here to cancel)")
+                    .font(.system(size: 13, weight: .bold))
+            }
+            .foregroundColor(p.onPrimary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(p.liftAmber)
+            .cornerRadius(14)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func skiNavHudCard(_ nav: SkiNavigationRoute) -> some View {
+        let etaMin = max(1, nav.totalDurationSec / 60)
+        return AlpineCard(palette: p, borderColor: p.accent, containerColor: p.surface.opacity(0.95), padding: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("SKI NAV · \(nav.destinationName)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(p.accent)
+                        .lineLimit(1)
+                    Text("~\(etaMin) min · \(TelemetryFormat.distance(nav.totalDistanceM, u))")
+                        .font(.system(size: 15, weight: .bold).monospacedDigit())
+                        .foregroundColor(p.textPrimary)
+                }
+                Spacer()
+                Button {
+                    viewModel.clearSkiNavigation()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(p.textMuted)
+                        .frame(width: 36, height: 36)
+                }
+            }
+
+            if let warn = nav.relaxedWarning {
+                Text(warn)
+                    .font(.system(size: 12))
+                    .foregroundColor(p.liftAmber)
+                    .padding(.top, 4)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(SkiDifficultyPreference.allCases) { pref in
+                    AlpineFilterChip(palette: p, selected: viewModel.squadState.maxDifficulty == pref, label: pref.shortLabel, showCheck: false) {
+                        viewModel.setSkiMaxDifficulty(pref)
+                    }
+                }
+            }
+            .padding(.top, 8)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(nav.steps.enumerated()), id: \.element.id) { idx, step in
+                        let col: Color = step.kind == .LIFT ? p.liftAmber : (step.kind == .WALK ? p.textMuted : p.color(for: step.difficulty))
+                        let kindText = step.kind == .LIFT ? "Lift" : (step.kind == .PISTE ? "Run" : "Walk")
+                        let mins = max(1, step.durationSec / 60)
+                        Text("\(idx + 1). \(kindText): \(step.name) (\(mins)m)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(p.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(col.opacity(0.18))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(col.opacity(0.7), lineWidth: 1))
+                            .cornerRadius(10)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private var mapMeetingSheet: some View {
+        NavigationStack {
+            List {
+                if let active = viewModel.squadState.snapshot?.meeting {
+                    Section("Current Meeting Spot") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(active.name).font(.system(size: 16, weight: .bold))
+                            if !active.timeLabel.isEmpty { Text(active.timeLabel).font(.caption).foregroundColor(p.liftAmber) }
+                        }
+                        Button("Navigate via Pistes") {
+                            showMeetSheet = false
+                            viewModel.navigateToMeetingSpot(openMap: false)
+                        }
+                        .foregroundColor(p.accent)
+                        Button("Clear Meeting Point", role: .destructive) {
+                            showMeetSheet = false
+                            viewModel.clearMeetingSpot()
+                        }
+                    }
+                }
+                Section {
+                    Button("Pick Spot Directly on 3D Map") {
+                        showMeetSheet = false
+                        meetingPickerEnabled = true
+                    }
+                    .foregroundColor(p.primary)
+                }
+                Section("Quick Gudauri Presets") {
+                    ForEach(GudauriMeetingPresets.all) { preset in
+                        Button {
+                            showMeetSheet = false
+                            viewModel.setMeetingSpot(name: preset.name, note: "", timeLabel: "", lat: preset.lat, lon: preset.lon)
+                        } label: {
+                            HStack {
+                                Text(preset.name).foregroundColor(.primary)
+                                Spacer()
+                                Text(preset.sector).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Squad Meeting Point")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { showMeetSheet = false } }
+            }
+        }
     }
 
     private var terrainLayersSheet: some View {

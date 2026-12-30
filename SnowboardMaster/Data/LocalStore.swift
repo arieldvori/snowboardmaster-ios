@@ -21,6 +21,8 @@ private struct StoreMetadata: Codable {
     var savedPlaces: [SavedPlace] = []
     var cachedWeather: GudauriWeatherReport?
     var cachedLiveStatus: GudauriLiveStatus?
+    var squadProfile: SquadProfile = SquadProfile()
+    var skiMaxDifficulty: SkiDifficultyPreference = .ALL
 }
 
 final class LocalStore {
@@ -177,6 +179,32 @@ final class LocalStore {
     func saveLiveStatusCache(_ status: GudauriLiveStatus) {
         lock.lock(); defer { lock.unlock() }
         meta.cachedLiveStatus = status
+        persistMetaLocked()
+    }
+
+    func squadProfile() -> SquadProfile {
+        lock.lock(); defer { lock.unlock() }
+        if meta.squadProfile.deviceId.isEmpty {
+            meta.squadProfile.deviceId = UUID().uuidString
+            persistMetaLocked()
+        }
+        return meta.squadProfile
+    }
+
+    func saveSquadProfile(_ profile: SquadProfile) {
+        lock.lock(); defer { lock.unlock() }
+        meta.squadProfile = profile
+        persistMetaLocked()
+    }
+
+    func skiMaxDifficulty() -> SkiDifficultyPreference {
+        lock.lock(); defer { lock.unlock() }
+        return meta.skiMaxDifficulty
+    }
+
+    func saveSkiMaxDifficulty(_ pref: SkiDifficultyPreference) {
+        lock.lock(); defer { lock.unlock() }
+        meta.skiMaxDifficulty = pref
         persistMetaLocked()
     }
 

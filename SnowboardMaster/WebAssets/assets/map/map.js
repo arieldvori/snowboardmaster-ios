@@ -10,6 +10,7 @@
   let satelliteEnabled = true;
   let is3DMode = true;
   let routePlannerActive = false;
+  let meetingPickerActive = false;
   let plannedWaypoints = [];
   let replayPoints = [];
   let replayIndex = 0;
@@ -322,6 +323,18 @@
         "saved-places": {
           type: "geojson",
           data: { type: "FeatureCollection", features: [] }
+        },
+        "ski-nav-route": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] }
+        },
+        "meeting-spot": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] }
+        },
+        "squad-members": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] }
         }
       },
       terrain: {
@@ -533,6 +546,114 @@
           }
         },
         {
+          id: "ski-nav-casing",
+          type: "line",
+          source: "ski-nav-route",
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": "#090E1A",
+            "line-width": 9.5,
+            "line-opacity": 0.92
+          }
+        },
+        {
+          id: "ski-nav-piste-line",
+          type: "line",
+          source: "ski-nav-route",
+          filter: ["!=", ["get", "kind"], "LIFT"],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": ["coalesce", ["get", "color"], "#10B981"],
+            "line-width": 5.5,
+            "line-opacity": 0.98
+          }
+        },
+        {
+          id: "ski-nav-lift-line",
+          type: "line",
+          source: "ski-nav-route",
+          filter: ["==", ["get", "kind"], "LIFT"],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": ["coalesce", ["get", "color"], "#F59E0B"],
+            "line-width": 5.0,
+            "line-dasharray": [2, 1.5],
+            "line-opacity": 0.98
+          }
+        },
+        {
+          id: "meeting-spot-halo",
+          type: "circle",
+          source: "meeting-spot",
+          layout: { visibility: "visible" },
+          paint: {
+            "circle-radius": 18,
+            "circle-color": "rgba(245, 158, 11, 0.28)"
+          }
+        },
+        {
+          id: "meeting-spot-circle",
+          type: "circle",
+          source: "meeting-spot",
+          layout: { visibility: "visible" },
+          paint: {
+            "circle-radius": 9.5,
+            "circle-color": "#F59E0B",
+            "circle-stroke-width": 2.5,
+            "circle-stroke-color": "#FFFFFF"
+          }
+        },
+        {
+          id: "meeting-spot-label",
+          type: "symbol",
+          source: "meeting-spot",
+          layout: {
+            visibility: "visible",
+            "text-field": ["get", "label"],
+            "text-font": ["NotoSansRegular"],
+            "text-size": 12.5,
+            "text-offset": [0, -1.6],
+            "text-anchor": "bottom",
+            "text-allow-overlap": true
+          },
+          paint: {
+            "text-color": "#FDE68A",
+            "text-halo-color": "#090E1A",
+            "text-halo-width": 2.0
+          }
+        },
+        {
+          id: "squad-members-circle",
+          type: "circle",
+          source: "squad-members",
+          layout: { visibility: "visible" },
+          paint: {
+            "circle-radius": 8.5,
+            "circle-color": ["coalesce", ["get", "color"], "#F97316"],
+            "circle-stroke-width": 2.5,
+            "circle-stroke-color": "#FFFFFF"
+          }
+        },
+        {
+          id: "squad-members-label",
+          type: "symbol",
+          source: "squad-members",
+          layout: {
+            visibility: "visible",
+            "text-field": ["get", "label"],
+            "text-font": ["NotoSansRegular"],
+            "text-size": 11.5,
+            "text-offset": [0, 1.5],
+            "text-anchor": "top",
+            "text-allow-overlap": true
+          },
+          paint: {
+            "text-color": "#F8FAFC",
+            "text-halo-color": "#090E1A",
+            "text-halo-width": 1.8
+          }
+        },
+        {
           id: "jump-markers",
           type: "circle",
           source: "session-jumps",
@@ -724,6 +845,15 @@
   }
 
   map.on("click", async (e) => {
+    if (meetingPickerActive) {
+      meetingPickerActive = false;
+      const lat = Number(e.lngLat.lat.toFixed(6));
+      const lon = Number(e.lngLat.lng.toFixed(6));
+      if (window.SnowboardMapBridge && window.SnowboardMapBridge.onMeetingPointPicked) {
+        window.SnowboardMapBridge.onMeetingPointPicked(lat, lon);
+      }
+      return;
+    }
     if (!routePlannerActive) return;
     const ele = await sampleElevationAt(e.lngLat.lat, e.lngLat.lng);
     plannedWaypoints.push({
@@ -823,6 +953,46 @@
       const vis = visible ? "visible" : "none";
       if (map.getLayer("saved-places-circle")) map.setLayoutProperty("saved-places-circle", "visibility", vis);
       if (map.getLayer("saved-places-label")) map.setLayoutProperty("saved-places-label", "visibility", vis);
+    },
+    setSquadMembers(geoJsonStr, visible) {
+      const src = map.getSource("squad-members");
+      if (src) {
+        src.setData(geoJsonStr ? JSON.parse(geoJsonStr) : { type: "FeatureCollection", features: [] });
+      }
+      const vis = visible ? "visible" : "none";
+      if (map.getLayer("squad-members-circle")) map.setLayoutProperty("squad-members-circle", "visibility", vis);
+      if (map.getLayer("squad-members-label")) map.setLayoutProperty("squad-members-label", "visibility", vis);
+    },
+    setMeetingSpot(geoJsonStr, visible) {
+      const src = map.getSource("meeting-spot");
+      if (src) {
+        src.setData(geoJsonStr ? JSON.parse(geoJsonStr) : { type: "FeatureCollection", features: [] });
+      }
+      const vis = visible ? "visible" : "none";
+      if (map.getLayer("meeting-spot-halo")) map.setLayoutProperty("meeting-spot-halo", "visibility", vis);
+      if (map.getLayer("meeting-spot-circle")) map.setLayoutProperty("meeting-spot-circle", "visibility", vis);
+      if (map.getLayer("meeting-spot-label")) map.setLayoutProperty("meeting-spot-label", "visibility", vis);
+    },
+    setSkiNavRoute(geoJsonStr, fitBounds) {
+      const src = map.getSource("ski-nav-route");
+      const data = geoJsonStr ? JSON.parse(geoJsonStr) : { type: "FeatureCollection", features: [] };
+      if (src) {
+        src.setData(data);
+      }
+      if (fitBounds && data.features && data.features.length > 0) {
+        const bounds = new maplibregl.LngLatBounds();
+        data.features.forEach((f) => {
+          if (f.geometry && f.geometry.type === "LineString") {
+            f.geometry.coordinates.forEach((c) => bounds.extend(c));
+          }
+        });
+        if (!bounds.isEmpty()) {
+          map.fitBounds(bounds, { padding: 75, pitch: is3DMode ? 52 : 0, duration: 850 });
+        }
+      }
+    },
+    setMeetingPickerEnabled(enabled) {
+      meetingPickerActive = !!enabled;
     },
     loadSavedRoute(waypointsJsonStr) {
       try {

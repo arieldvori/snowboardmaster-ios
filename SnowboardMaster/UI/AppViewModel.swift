@@ -28,16 +28,33 @@ struct ConditionsUiState {
     var errorMessage: String? = nil
 }
 
+struct SquadUiState {
+    var profile: SquadProfile = SquadProfile()
+    var snapshot: SquadSnapshot? = nil
+    var isLoading: Bool = false
+    var errorMessage: String? = nil
+    var maxDifficulty: SkiDifficultyPreference = .ALL
+    var activeNavRoute: SkiNavigationRoute? = nil
+    var fitSkiNavTrigger: Int = 0
+    var focusLat: Double = 0
+    var focusLon: Double = 0
+    var focusTrigger: Int = 0
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
     let resortRepository: GudauriResortRepository
     let analyticsEngine: SessionAnalyticsEngine
     let simulator: GudauriSimulator
+    let skiRouter: GudauriSkiRouter
+    let squadClient = SupabaseSquadClient()
     let store: LocalStore
     let trackingManager: TrackingManager
     private let openMeteoClient = OpenMeteoClient()
     private let conditionsScraper = GudauriConditionsScraper()
     private var cancellables = Set<AnyCancellable>()
+    private var squadPollingTask: Task<Void, Never>?
+    private var squadWatchCount: Int = 0
 
     @Published var selectedTab: Int = 0
     @Published var preferences: UserPreferences
@@ -49,6 +66,7 @@ final class AppViewModel: ObservableObject {
     @Published var personalRecords: PersonalRecords = PersonalRecords()
     @Published var mapState = MapUiState()
     @Published var conditionsState = ConditionsUiState()
+    @Published var squadState = SquadUiState()
     @Published var liveTracking = LiveTrackingState()
 
     @Published var activeShareItem: ShareFileItem?
@@ -74,9 +92,14 @@ final class AppViewModel: ObservableObject {
         self.resortRepository = repo
         self.analyticsEngine = analytics
         self.simulator = sim
+        self.skiRouter = GudauriSkiRouter(resortRepository: repo)
         self.store = localStore
         self.trackingManager = tracker
         self.preferences = localStore.preferences()
+        self.squadState = SquadUiState(
+            profile: localStore.squadProfile(),
+            maxDifficulty: localStore.skiMaxDifficulty()
+        )
 
         // Warm up localhost asset server immediately
         _ = LocalAssetServer.shared
@@ -92,7 +115,7 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor in
                 self?.reloadAllLocalData()
                 self?.showBanner("Session saved to Logbook")
-                self?.selectedTab = 2
+                self?.selectedTab = 3
                 self?.deepLinkedSessionId = completedId
             }
         }
@@ -196,8 +219,294 @@ final class AppViewModel: ObservableObject {
         let savedId = store.saveCompleteSession(demo)
         reloadAllLocalData()
         showBanner("Demo Gudauri day added (\(demo.session.runCount) runs)")
-        selectedTab = 2
+        selectedTab = 3
         deepLinkedSessionId = savedId
+    }
+
+    // MARK: - Squad, Live Location, Meeting Point & Offline Ski Router
+
+    func enterSquadWatch() {
+        squadWatchCount += 1
+        if squadWatchCount == 1 {
+            startSquadForegroundPolling()
+        }
+    }
+
+    func exitSquadWatch() {
+        squadWatchCount = max(0, squadWatchCount - 1)
+        if squadWatchCount == 0 {
+            squadPollingTask?.cancel()
+            squadPollingTask = nil
+        }
+    }
+
+    private func startSquadForegroundPolling() {
+        squadPollingTask?.cancel()
+        squadPollingTask = Task { [weak self] in
+            var firstPing = true
+            while !Task.isCancelled {
+                guard let self, self.squadWatchCount > 0 else { return }
+                let prof = self.squadState.profile
+                if prof.isJoined, let code = prof.squadCode {
+                    if firstPing {
+                        firstPing = false
+                        try? await self.squadClient.requestLocationPing(code: code)
+                        await self.syncTodayRealStats(profile: prof, code: code)
+                    }
+                    await self.uploadOwnLocationIfAvailable(profile: prof, code: code)
+                    await self.refreshSquadSnapshot(code: code, showSpinner: false)
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+    }
+
+    func refreshSquadNow() {
+        let prof = squadState.profile
+        guard prof.isJoined, let code = prof.squadCode else { return }
+        Task {
+            squadState.isLoading = true
+            squadState.errorMessage = nil
+            try? await squadClient.requestLocationPing(code: code)
+            await uploadOwnLocationIfAvailable(profile: prof, code: code)
+            await syncTodayRealStats(profile: prof, code: code)
+            await refreshSquadSnapshot(code: code, showSpinner: false)
+        }
+    }
+
+    private func refreshSquadSnapshot(code: String, showSpinner: Bool) async {
+        if showSpinner { squadState.isLoading = true }
+        do {
+            let snap = try await squadClient.fetchSquadSnapshot(code: code)
+            squadState.snapshot = snap
+            squadState.isLoading = false
+            squadState.errorMessage = nil
+        } catch {
+            squadState.isLoading = false
+            squadState.errorMessage = "Offline or sync error: \(error.localizedDescription)"
+        }
+    }
+
+    private func uploadOwnLocationIfAvailable(profile: SquadProfile, code: String) async {
+        let live = liveTracking
+        let hasReal = live.liveLat != nil && live.liveLon != nil && !live.isSimulated
+        try? await squadClient.upsertMemberLocation(
+            squadCode: code,
+            profile: profile,
+            lat: hasReal ? live.liveLat : nil,
+            lon: hasReal ? live.liveLon : nil,
+            altitudeM: hasReal ? live.currentAltitudeM : nil,
+            speedKmh: hasReal ? live.currentSpeedKmh : nil,
+            segmentType: (live.isTracking && !live.isSimulated) ? live.activeSegmentType.rawValue : nil,
+            featureName: (live.isTracking && !live.isSimulated) ? live.activeSectorOrFeature : nil
+        )
+    }
+
+    private func syncTodayRealStats(profile: SquadProfile, code: String) async {
+        let todayIso = SupabaseSquadClient.todayIsoTbilisi()
+        let live = liveTracking
+        let includeLive = live.isTracking && !live.isSimulated
+        let liveId = includeLive ? live.activeSessionId : nil
+        let savedToday = store.sessions().filter {
+            !$0.isSimulated && $0.id != liveId && SupabaseSquadClient.todayIsoTbilisi(epochMs: $0.startTimeMs) == todayIso
+        }
+        var bestJump: Float = 0
+        for rs in savedToday {
+            if let d = store.loadSessionDetails(rs.id) {
+                bestJump = max(bestJump, d.jumps.map(\.airtimeSec).max() ?? 0)
+            }
+        }
+        let totalVert = savedToday.map(\.verticalDropM).reduce(0, +) + (includeLive ? live.verticalDropM : 0)
+        let maxSpd = max(savedToday.map(\.maxSpeedKmh).max() ?? 0, includeLive ? live.maxSpeedKmh : 0)
+        let totalRuns = savedToday.map(\.runCount).reduce(0, +) + (includeLive ? live.runCount : 0)
+        let totalDist = savedToday.map(\.ridingDistanceM).reduce(0, +) + (includeLive ? live.totalDistanceM : 0)
+        guard totalRuns > 0 || totalVert >= 5 || maxSpd >= 3 else { return }
+
+        let stat = SquadDailyStat(
+            deviceId: profile.deviceId,
+            dayIso: todayIso,
+            verticalDropM: totalVert,
+            maxSpeedKmh: maxSpd,
+            runCount: totalRuns,
+            ridingDistanceM: totalDist,
+            biggestJumpAirtimeSec: bestJump
+        )
+        try? await squadClient.upsertDailyStats(squadCode: code, stat: stat)
+    }
+
+    func createSquad(squadName: String, displayName: String, colorHex: String) {
+        let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { showBanner("Enter your rider name"); return }
+        Task {
+            squadState.isLoading = true
+            squadState.errorMessage = nil
+            var draft = store.squadProfile()
+            draft.displayName = clean
+            draft.colorHex = colorHex
+            draft.sharingEnabled = true
+            do {
+                let snap = try await squadClient.createSquad(name: squadName, profile: draft)
+                draft.squadCode = snap.code
+                draft.squadName = snap.name
+                store.saveSquadProfile(draft)
+                squadState.profile = draft
+                squadState.snapshot = snap
+                squadState.isLoading = false
+                showBanner("Squad '\(snap.name)' created · \(snap.code)")
+                if squadWatchCount > 0 { startSquadForegroundPolling() }
+            } catch {
+                squadState.isLoading = false
+                squadState.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func joinSquad(rawCode: String, displayName: String, colorHex: String) {
+        let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { showBanner("Enter your rider name"); return }
+        Task {
+            squadState.isLoading = true
+            squadState.errorMessage = nil
+            var draft = store.squadProfile()
+            draft.displayName = clean
+            draft.colorHex = colorHex
+            draft.sharingEnabled = true
+            do {
+                let snap = try await squadClient.joinSquad(rawCode: rawCode, profile: draft)
+                draft.squadCode = snap.code
+                draft.squadName = snap.name
+                store.saveSquadProfile(draft)
+                squadState.profile = draft
+                squadState.snapshot = snap
+                squadState.isLoading = false
+                showBanner("Joined '\(snap.name)'")
+                if squadWatchCount > 0 { startSquadForegroundPolling() }
+            } catch {
+                squadState.isLoading = false
+                squadState.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func leaveSquad() {
+        let prof = squadState.profile
+        Task {
+            if let code = prof.squadCode {
+                try? await squadClient.leaveSquad(squadCode: code, deviceId: prof.deviceId)
+            }
+            var cleared = prof
+            cleared.squadCode = nil
+            cleared.squadName = nil
+            store.saveSquadProfile(cleared)
+            squadState.profile = cleared
+            squadState.snapshot = nil
+            squadState.activeNavRoute = nil
+            showBanner("Left squad")
+        }
+    }
+
+    func toggleSquadSharing(_ enabled: Bool) {
+        var prof = squadState.profile
+        prof.sharingEnabled = enabled
+        store.saveSquadProfile(prof)
+        squadState.profile = prof
+        if let code = prof.squadCode {
+            Task {
+                await uploadOwnLocationIfAvailable(profile: prof, code: code)
+                await refreshSquadSnapshot(code: code, showSpinner: false)
+            }
+        }
+    }
+
+    func setMeetingSpot(name: String, note: String, timeLabel: String, lat: Double, lon: Double) {
+        let prof = squadState.profile
+        guard let code = prof.squadCode else {
+            showBanner("Join a squad first")
+            return
+        }
+        let spot = SquadMeetingSpot(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Meeting Spot" : name.trimmingCharacters(in: .whitespacesAndNewlines),
+            note: note.trimmingCharacters(in: .whitespacesAndNewlines),
+            timeLabel: timeLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+            lat: lat,
+            lon: lon,
+            setBy: prof.displayName.isEmpty ? "Rider" : prof.displayName,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        Task {
+            do {
+                try await squadClient.setMeetingSpot(squadCode: code, spot: spot)
+                await refreshSquadSnapshot(code: code, showSpinner: false)
+                showBanner("Meeting set: \(spot.name)")
+            } catch {
+                showBanner("Failed to set meeting: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func clearMeetingSpot() {
+        guard let code = squadState.profile.squadCode else { return }
+        Task {
+            try? await squadClient.clearMeetingSpot(squadCode: code)
+            await refreshSquadSnapshot(code: code, showSpinner: false)
+            squadState.activeNavRoute = nil
+            showBanner("Meeting spot cleared")
+        }
+    }
+
+    func setSkiMaxDifficulty(_ pref: SkiDifficultyPreference) {
+        store.saveSkiMaxDifficulty(pref)
+        squadState.maxDifficulty = pref
+        if squadState.activeNavRoute != nil {
+            navigateToMeetingSpot(openMap: false)
+        }
+    }
+
+    func navigateToMeetingSpot(openMap: Bool = true) {
+        guard let spot = squadState.snapshot?.meeting else {
+            showBanner("No meeting spot set yet")
+            return
+        }
+        let live = liveTracking
+        let hasLatLon = live.liveLat != nil && live.liveLon != nil
+        let startLat = hasLatLon ? live.liveLat! : 42.4782
+        let startLon = hasLatLon ? live.liveLon! : 44.4961
+        let avoid = Set(
+            (conditionsState.liveStatus?.lifts ?? [])
+                .filter { $0.status == .CLOSED || $0.status == .WIND_HOLD }
+                .map(\.name)
+        )
+        if let route = skiRouter.findRoute(
+            startLat: startLat,
+            startLon: startLon,
+            destLat: spot.lat,
+            destLon: spot.lon,
+            destinationName: spot.name,
+            maxDifficulty: squadState.maxDifficulty,
+            avoidLiftNames: avoid
+        ) {
+            squadState.activeNavRoute = route
+            squadState.fitSkiNavTrigger += 1
+            if !hasLatLon && openMap {
+                showBanner("Routing from New Gudauri base (no live GPS fix)")
+            } else if let warn = route.relaxedWarning {
+                showBanner(warn)
+            }
+            if openMap { selectedTab = 1 }
+        } else {
+            showBanner("Could not compute a route to \(spot.name)")
+        }
+    }
+
+    func clearSkiNavigation() {
+        squadState.activeNavRoute = nil
+    }
+
+    func flyToSquadMember(lat: Double, lon: Double) {
+        squadState.focusLat = lat
+        squadState.focusLon = lon
+        squadState.focusTrigger += 1
+        selectedTab = 1
     }
 
     func clearSimulatedSessions() {

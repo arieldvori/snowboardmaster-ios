@@ -79,7 +79,10 @@ final class TrackingManager: NSObject, ObservableObject, CLLocationManagerDelega
     private let analyticsEngine: SessionAnalyticsEngine
     private let simulator: GudauriSimulator
     private let store: LocalStore
+    private let squadClient = SupabaseSquadClient()
     private let voiceService = VoiceCalloutService()
+    private var squadWatchTask: Task<Void, Never>?
+    private var lastSquadUploadMs: Int64 = 0
 
     private let elevationEngine = ElevationFusionEngine()
     private let imuDetector = ImuTelemetryDetector()
@@ -195,6 +198,51 @@ final class TrackingManager: NSObject, ObservableObject, CLLocationManagerDelega
                 }
             }
         }
+
+        startSquadWatchLoop()
+    }
+
+    private func startSquadWatchLoop() {
+        squadWatchTask?.cancel()
+        squadWatchTask = Task { [weak self] in
+            var activeWatchUntilMs: Int64 = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                let snap = self.state
+                if !snap.isTracking || snap.isSimulated { return }
+                if !snap.isPaused {
+                    let profile = self.store.squadProfile()
+                    if profile.isJoined, profile.sharingEnabled, let code = profile.squadCode {
+                        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                        if nowMs > activeWatchUntilMs {
+                            if let reqAt = await self.squadClient.fetchLocationRequestedAtMs(code: code),
+                               nowMs - reqAt <= 180_000 {
+                                activeWatchUntilMs = reqAt + 180_000
+                            }
+                        }
+                        if nowMs <= activeWatchUntilMs,
+                           nowMs - self.lastSquadUploadMs >= 15_000,
+                           let lat = snap.liveLat, let lon = snap.liveLon {
+                            self.lastSquadUploadMs = nowMs
+                            try? await self.squadClient.upsertMemberLocation(
+                                squadCode: code,
+                                profile: profile,
+                                lat: lat,
+                                lon: lon,
+                                altitudeM: snap.currentAltitudeM,
+                                speedKmh: snap.currentSpeedKmh,
+                                segmentType: snap.activeSegmentType.rawValue,
+                                featureName: snap.activeSectorOrFeature
+                            )
+                        }
+                        let delayNs: UInt64 = (Int64(Date().timeIntervalSince1970 * 1000) <= activeWatchUntilMs) ? 15_000_000_000 : 60_000_000_000
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        continue
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
     }
 
     func startLiveSimulation() {
@@ -262,6 +310,31 @@ final class TrackingManager: NSObject, ObservableObject, CLLocationManagerDelega
         var savedId: Int64?
         if !details.points.isEmpty {
             savedId = store.saveCompleteSession(details)
+            if !wasSim {
+                let profile = store.squadProfile()
+                if profile.isJoined, let code = profile.squadCode {
+                    let todayIso = SupabaseSquadClient.todayIsoTbilisi()
+                    let allRealToday = store.sessions().filter { !$0.isSimulated && SupabaseSquadClient.todayIsoTbilisi(epochMs: $0.startTimeMs) == todayIso }
+                    var bestJump: Float = 0
+                    for rs in allRealToday {
+                        if let d = store.loadSessionDetails(rs.id) {
+                            bestJump = max(bestJump, d.jumps.map(\.airtimeSec).max() ?? 0)
+                        }
+                    }
+                    let stat = SquadDailyStat(
+                        deviceId: profile.deviceId,
+                        dayIso: todayIso,
+                        verticalDropM: allRealToday.map(\.verticalDropM).reduce(0, +),
+                        maxSpeedKmh: allRealToday.map(\.maxSpeedKmh).max() ?? 0,
+                        runCount: allRealToday.map(\.runCount).reduce(0, +),
+                        ridingDistanceM: allRealToday.map(\.ridingDistanceM).reduce(0, +),
+                        biggestJumpAirtimeSec: bestJump
+                    )
+                    Task {
+                        try? await self.squadClient.upsertDailyStats(squadCode: code, stat: stat)
+                    }
+                }
+            }
         } else {
             store.deleteSession(sessionId)
         }
@@ -321,6 +394,8 @@ final class TrackingManager: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func teardownSensorsAndTimers() {
+        squadWatchTask?.cancel()
+        squadWatchTask = nil
         tickTimer?.invalidate()
         tickTimer = nil
         simTimer?.invalidate()
