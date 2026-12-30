@@ -59,20 +59,19 @@ final class SnowboardMasterTests: XCTestCase {
         XCTAssertNil(singleRunReport.notesText)
     }
 
-    func testElevationFusionAndImuJumpDetection() {
+    func testElevationFusionAndImuJumpDetection() throws {
         let fusion = ElevationFusionEngine()
         let anchored = fusion.onGpsAltitude(2700.0, accuracyM: 6.0)
         XCTAssertEqual(anchored, 2700.0, accuracy: 0.1)
         _ = fusion.onPressureSample(730.0)
-        let dropped = fusion.onPressureSample(731.5)
-        XCTAssertNotNil(dropped)
-        XCTAssertLessThan(dropped!, 2700.0)
+        let dropped = try XCTUnwrap(fusion.onPressureSample(731.0))
+        XCTAssertLessThan(dropped, 2700.0)
 
         let imu = ImuTelemetryDetector()
-        _ = imu.onAccelerometerSampleG(gx: 0.05, gy: 0.05, gz: 0.05, timestampMs: 1000, activeSegment: .RUN, lat: 42.49, lon: 44.49, speedMps: 12.0)
-        let landing = imu.onAccelerometerSampleG(gx: 0.2, gy: 0.2, gz: 2.6, timestampMs: 1650, activeSegment: .RUN, lat: 42.49, lon: 44.49, speedMps: 12.0)
-        XCTAssertNotNil(landing.jump)
-        XCTAssertEqual(landing.jump!.airtimeSec, 0.65, accuracy: 0.02)
+        _ = imu.onAccelerometerSampleG(gx: 0.05, gy: 0.05, gz: 0.05, timestampMs: 3000, activeSegment: .RUN, lat: 42.49, lon: 44.49, speedMps: 12.0)
+        let landing = imu.onAccelerometerSampleG(gx: 0.2, gy: 0.2, gz: 2.6, timestampMs: 3650, activeSegment: .RUN, lat: 42.49, lon: 44.49, speedMps: 12.0)
+        let jump = try XCTUnwrap(landing.jump)
+        XCTAssertEqual(jump.airtimeSec, 0.65, accuracy: 0.02)
     }
 
     func testGudauriSkiRouter() {
